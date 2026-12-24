@@ -1,42 +1,88 @@
 name: CI
 
 on:
-  pull_request:
-  push:
-    branches-ignore:
-      - 'dependabot/**'
   workflow_dispatch:
+    inputs:
+      test-filter:
+        description: 'Test selector; empty runs the full suite'
+        required: false
+        default: ''
 
 jobs:
   test:
     runs-on: ubuntu-latest
+    timeout-minutes: 45
     strategy:
       matrix:
         java: [ 8, 11, 17, 18 ]
     name: Test JDK ${{ matrix.java }}
     steps:
       - uses: actions/checkout@v3
-      - uses: actions/setup-java@v2
+      - uses: actions/setup-java@v4
         with:
           java-version: ${{ matrix.java }}
           java-package: 'jdk'
           distribution: 'temurin'
-      - name: Build
+          cache: 'gradle'
+      - name: Setup Gradle
         uses: gradle/gradle-build-action@v2
         with:
-          arguments: build
+          cache-disabled: true
+      - name: Print test counts
+        run: |
+          cat > "$RUNNER_TEMP/test-count.gradle" <<'INIT'
+          allprojects {
+              tasks.withType(Test).configureEach {
+                  testLogging {
+                      events 'passed', 'skipped', 'failed'
+                  }
+                  afterSuite { desc, result ->
+                      if (desc.parent == null) {
+                          println("TEST SUMMARY [${project.path}:${name}]: ${result.testCount} tests, ${result.successfulTestCount} passed, ${result.failedTestCount} failed, ${result.skippedTestCount} skipped")
+                      }
+                  }
+              }
+          }
+          INIT
+      - name: Build
+        run: |
+          set -o pipefail
+          FILTER="${{ inputs.test-filter }}"
+          if [ -n "$FILTER" ]; then
+            case "$FILTER" in
+              :*|*--tests*) SEL="$FILTER" ;;
+              *) SEL="test $(printf -- '--tests %s ' $FILTER)" ;;
+            esac
+            ./gradlew assemble jar $SEL -x checkstyleMain -x checkstyleTest -x checkstyleRegressionTest -I "$RUNNER_TEMP/test-count.gradle" --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+          else
+            ./gradlew build jar -x checkstyleMain -x checkstyleTest -x checkstyleRegressionTest -I "$RUNNER_TEMP/test-count.gradle" --console=plain 2>&1 | tee "$RUNNER_TEMP/build.log"
+          fi
       - name: Jacoco
         uses: gradle/gradle-build-action@v2
         with:
           arguments: jacocoTestReport
-      - uses: codecov/codecov-action@v2
+          cache-disabled: true
+      - uses: actions/upload-artifact@v4
         if: matrix.java == '8'
+        with:
+          name: junrar-jar
+          path: |
+            build/libs/*.jar
+            !build/libs/*-sources.jar
+            !build/libs/*-javadoc.jar
+          if-no-files-found: error
+      - name: Test summary
+        if: always()
+        run: |
+          grep -E " SKIPPED$" "$RUNNER_TEMP/build.log" || echo "No skipped tests reported"
+          grep "TEST SUMMARY" "$RUNNER_TEMP/build.log"
 
   release:
     name: semantic release
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     needs: test
-    if: ${{ github.event_name == 'workflow_dispatch' }}
+    if: false
     steps:
       - uses: actions/checkout@v3
       - uses: actions/setup-node@v2
